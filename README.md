@@ -67,7 +67,7 @@
 ## 학생 등급 (STUDENT / SOLVER / LISTENER)
 - **`student_tiers.sql`** 을 Supabase SQL Editor 에서 한 번 실행하세요 (`staff_roles.sql` 이 먼저 적용돼 있어야 해요). 기존 정책은 그대로 두고 제한만 "추가"해요.
 - 등급이 없는 기존 학생은 전부 **STUDENT** (지금과 똑같이 전부 이용).
-- **SOLVER** 문제(문제집·숙제·제출)만 · 강의·라이브 X / **LISTENER** 강의·라이브 시청 O · 문제·라이브 문제 X. 공지·질문·과제·자유 게시판은 모두 가능.
+- **SOLVER** 문제(문제집·숙제·제출)만 · 강의·라이브 X / **LISTENER** 강의만 · 문제·라이브 X. (V5.10.3부터 라이브는 영상 없이 실시간 문제 풀이만 있어요. 강의는 구글 미트) 공지·질문·과제·자유 게시판은 모두 가능.
 - 직원(OWNER/ADMIN/TEACHER/MOD)은 등급과 상관없이 제한 없음. 부여는 🛠️ 관리자 › 👥 회원 › 승인된 학생 옆 버튼 (회원 관리 권한: OWNER/ADMIN/MOD).
 - 표를 바꾸려면 SQL 의 `tier_allows()` 와 `app.js` 의 `TIER_OK`(그리고 `golive.js` 의 `tierCan`)를 같이 고쳐요.
 

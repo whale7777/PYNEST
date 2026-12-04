@@ -58,16 +58,16 @@
   const staffTag = () => { const r = staffRole(); return r ? ` (${r === 'owner' ? '선생님' : ROLE_NAME[r]})` : ''; };
 
   /* ---------- 학생 등급 (student_tiers.sql 의 tier_allows() 와 같은 표예요. 바꾸면 SQL 도 같이 바꿔요) ----------
-     STUDENT 전부 · SOLVER 문제만(강의·라이브 X) · LISTENER 강의·라이브만(문제·라이브 문제 X). 직원은 제한 없음 */
+     STUDENT 전부 · SOLVER 문제만(강의·라이브 X) · LISTENER 강의만(문제·라이브 X). 라이브는 실시간 문제 풀이만 남아서 live_problem 으로 판단해요. 직원은 제한 없음 */
   const TIER_NAME = { student: 'STUDENT', solver: 'SOLVER', listener: 'LISTENER' };
-  const TIER_DESC = { student: '모든 기능', solver: '문제만 (강의·라이브 제외)', listener: '문제·라이브 문제 제외 모두' };
+  const TIER_DESC = { student: '모든 기능', solver: '문제만 (강의·라이브 제외)', listener: '강의만 (문제·라이브 제외)' };
   const TIER_OK = { student: () => true, solver: (f) => f === 'problem', listener: (f) => f === 'lecture' || f === 'live' };
   const myTier = () => (staffRole() ? 'student' : (me && me.tier) || 'student');
   const tierCan = (feat) => (TIER_OK[myTier()] || TIER_OK.student)(feat); // feat: lecture / problem / live / live_problem
   const tierTag = () => (myTier() === 'student' ? '' : ` · ${TIER_NAME[myTier()]}`);
 
   /* ---------- V3.1.0 : 티어 · 뱃지 · 이름(별명) · 난이도 ---------- */
-  const APP_VERSION = '5.10.2';
+  const APP_VERSION = '5.10.3';
   // 안드로이드 앱(APK) 직접 내려받기 — 구글 드라이브 파일 ID (바꾸려면 이 ID만 고치세요)
   const APK_ID = '11135n6qMtN7vxzVPNH57R1Feo0A-XVly';
   const APK_LATEST = '1.3.1'; // 드라이브에 올린 최신 앱(APK) 버전
@@ -429,14 +429,14 @@
 
   /* ---------- 앱 뼈대 ---------- */
   const NAV = [
-    ['home', '🏠', '홈', '', '배우기'], ['learn', '📚', '학습', '', '배우기'], ['lectures', '🎬', '강의', '', '배우기'], ['sets', '📄', '문제', '', '배우기'], ['golive/', '📡', '라이브 · 저지', 'ext', '배우기'],
+    ['home', '🏠', '홈', '', '배우기'], ['learn', '📚', '학습', '', '배우기'], ['lectures', '🎬', '강의', '', '배우기'], ['sets', '📄', '문제', '', '배우기'], ['golive/', '📡', '라이브 문제', 'ext', '배우기'],
     ['lab', '🔬', '연구', '', '배우기'],
     ['ranking', '🏆', '랭킹', '', '경쟁'], ['exam', '📝', '시험', '', '경쟁'],
     ['board', '💬', '게시판', '', '소통'], ['market', '🛍️', '마켓', '', '소통'],
   ];
 
   function renderShell() {
-    const items = NAV.filter(([k]) => (k === 'lectures' ? tierCan('lecture') : k === 'sets' ? tierCan('problem') : k === 'golive/' ? tierCan('live') : true));
+    const items = NAV.filter(([k]) => (k === 'lectures' ? tierCan('lecture') : k === 'sets' ? tierCan('problem') : k === 'golive/' ? tierCan('live_problem') : true));
     items.push(['me', '👤', '나', '', '내 공간']);
     if (can('review')) items.push(['review', '📥', '제출함', '', '내 공간']);
     if (staffRole()) items.push(['admin', '🛠️', '관리자', '', '내 공간']);
@@ -526,7 +526,7 @@
       settings: () => pageSettings(b, c),
       me: () => pageSettings(b, c),
       judge: () => pageSoon('⚖️ 온라인 저지', '코드를 제출하면 자동으로 채점해주는 기능이에요. 수업 시간에 선생님 노트북에서 돌리는 방식으로 곧 붙일 예정이에요.'),
-      live: () => pageSoon('📡 라이브', '수업 시간에 실시간으로 강의를 보는 기능이에요. 곧 붙일 예정이에요.'),
+      live: () => { location.href = 'golive/'; return ['<p class="loading">라이브 문제로 이동하는 중…</p>']; },
     };
 
     const tok = ++navTok;
@@ -7495,7 +7495,7 @@ print("\\x01LX" + __j.dumps({"f": __fr, "e": __err}, ensure_ascii=False))
         <div style="margin:10px 0"><div class="muted small">상태</div>
           <button class="${pr.status === 'approved' ? 'ghost' : 'primary'}" data-pfst="approved" type="button">승인</button> <button class="ghost" data-pfst="rejected" type="button">사용 중지</button>
           ${can('reset_pw') ? ' <button class="ghost" id="pfPw" type="button">🔑 비밀번호 초기화</button>' : ''}</div>
-        <div style="margin:10px 0"><div class="muted small">학생 등급 — STUDENT 모든 기능 · SOLVER 문제만 · LISTENER 강의·라이브만</div>${tierBtns}</div>
+        <div style="margin:10px 0"><div class="muted small">학생 등급 — STUDENT 모든 기능 · SOLVER 문제만 · LISTENER 강의만</div>${tierBtns}</div>
         <div style="margin:10px 0"><div class="muted small">별명 (비우면 삭제)</div><div class="form-actions" style="gap:6px"><input type="text" id="pfNick" maxlength="20" value="${esc(p.name || '')}" style="flex:1"><button class="ghost" id="pfNickGo" type="button">저장</button></div></div>
       </details>` : ''}
       ${adm ? `<details><summary><b>💎 점수 · 포인트 · 배지 · 아이템</b></summary>
@@ -7650,7 +7650,7 @@ print("\\x01LX" + __j.dumps({"f": __fr, "e": __err}, ensure_ascii=False))
     const block = (title, arr, btns) => `<h3>${title} (${arr.length})</h3><div class="card list">${arr.length ? arr.map((x) => line(x, btns(x))).join('') : '<p class="muted center pad">없어요.</p>'}</div>`;
     return [
       block('가입 신청 대기', pending, (x) => `<button class="primary" data-act="approve" data-id="${x.id}">승인</button> <button class="ghost" data-act="reject" data-id="${x.id}">거절</button>`)
-      + (tierOk ? '<p class="muted small">학생 등급 — STUDENT 모든 기능 · SOLVER 문제만(강의·라이브 제외) · LISTENER 강의·라이브만(문제·라이브 문제 제외)</p>' : '')
+      + (tierOk ? '<p class="muted small">학생 등급 — STUDENT 모든 기능 · SOLVER 문제만(강의·라이브 제외) · LISTENER 강의만(문제·라이브 제외)</p>' : '')
       + block('승인된 학생', approved, (x) => (rankOf(x) >= myRank ? '<span class="muted small">상위/동급 계정</span>' : `${tierBtns(x)}${can('reset_pw') ? `<button class="ghost" data-act="reset" data-name="${esc(x.username)}">비밀번호 초기화</button> ` : ''}<button class="ghost" data-act="reject" data-id="${x.id}">사용 중지</button>`))
       + block('거절/중지', rejected, (x) => `<button class="ghost" data-act="approve" data-id="${x.id}">다시 승인</button>`),
       (v) => {

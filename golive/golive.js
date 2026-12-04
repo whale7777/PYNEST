@@ -15,228 +15,15 @@
   const emailOf = (id) => `${id.toLowerCase()}@pyclass.site`;
   let me = null;
   let navTok = 0;
-  let LIVE = null; // 진행 중인 사이트 방송 (다른 페이지로 이동해도 유지돼요)
-  let liveUi = null; // 지금 열려 있는 방송 콘솔이 화면을 다시 그리는 함수
   let timers = [];
   const isAdmin = () => !!me && (me.role === 'admin' || me.staff === 'admin'); // OWNER / ADMIN (직원 역할은 staff_roles.sql)
-  // 학생 등급 (student_tiers.sql): solver 는 라이브 X, listener 는 라이브 시청 O · 라이브 문제 X. 직원은 제한 없음
+  // 학생 등급 (student_tiers.sql): solver · listener 는 라이브 문제 X. 직원은 제한 없음
   const isStaff = () => !!me && (me.role === 'admin' || !!me.staff);
-  const tierCan = (feat) => { if (isStaff()) return true; const t = (me && me.tier) || 'student'; return t === 'solver' ? false : t === 'listener' ? feat === 'live' : true; };
+  const tierCan = (feat) => { if (isStaff()) return true; const t = (me && me.tier) || 'student'; return t === 'student'; }; // 라이브 = 실시간 문제 풀이라 STUDENT 만
   const clearTimers = () => { timers.forEach(clearInterval); timers = []; };
   const every = (fn, ms) => { timers.push(setInterval(fn, ms)); };
   let cleanups = [];
   const runCleanups = () => { const c = cleanups; cleanups = []; c.forEach((f) => { try { f(); } catch (e) { /* 무시 */ } }); };
-  const rand = () => Math.random().toString(36).slice(2, 10);
-  const ICE = (typeof CONFIG !== 'undefined' && CONFIG.ICE_SERVERS) || [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
-  const WEBRTC = 'webrtc'; // stream_url 이 이 값이면 "사이트에서 바로 방송"
-
-  /* ---------- 사이트 직접 방송 (WebRTC) : 신호는 Supabase Realtime 으로 주고받아요 ---------- */
-  function startViewer(sesId, vid, onState, q0 = 'auto') {
-    const me0 = rand();
-    let pc = null;
-    let hostId = null;
-    let got = false;
-    let stopped = false;
-    let pend = [];
-    let want = q0;
-    let graceT = null;
-    const ch = sb.channel(`live-${sesId}`, { config: { broadcast: { self: false } } });
-    const send = (m) => ch.send({ type: 'broadcast', event: 'sig', payload: { ...m, from: me0 } });
-    const hello = () => { if (!got && !stopped) send({ t: 'hello' }); };
-    const sendQ = () => { if (hostId && want) send({ t: 'q', to: hostId, v: want }); };
-    ch.on('broadcast', { event: 'sig' }, async ({ payload: m }) => {
-      if (stopped || (m.to && m.to !== me0)) return;
-      if (m.t === 'host-up') hello();
-      else if (m.t === 'host-down') { got = false; clearTimeout(graceT); if (pc) pc.close(); pc = null; vid.srcObject = null; onState('ended'); }
-      else if (m.t === 'offer') {
-        if (pc) pc.close();
-        clearTimeout(graceT);
-        pend = [];
-        hostId = m.from;
-        pc = new RTCPeerConnection({ iceServers: ICE });
-        const mine = pc;
-        mine.ontrack = (e) => { vid.srcObject = e.streams[0]; got = true; onState('live', e.streams[0]); setTimeout(sendQ, 300); };
-        mine.onicecandidate = (e) => { if (e.candidate) send({ t: 'ice', to: hostId, c: e.candidate.toJSON() }); };
-        mine.onconnectionstatechange = () => {
-          if (mine !== pc) return;
-          const st = mine.connectionState;
-          if (st === 'connected') { clearTimeout(graceT); if (got) onState('live', vid.srcObject); }
-          else if (st === 'disconnected') {
-            // 잠깐 끊긴 건 저절로 돌아오는 경우가 많아서 6초는 기다려 줘요
-            onState('retry');
-            clearTimeout(graceT);
-            graceT = setTimeout(() => { if (mine === pc && mine.connectionState !== 'connected') { got = false; hello(); } }, 6000);
-          } else if (st === 'failed' || st === 'closed') { clearTimeout(graceT); got = false; onState('retry'); hello(); }
-        };
-        await mine.setRemoteDescription(m.sdp);
-        pend.forEach((c) => mine.addIceCandidate(c).catch(() => {}));
-        pend = [];
-        const ans = await mine.createAnswer();
-        await mine.setLocalDescription(ans);
-        send({ t: 'answer', to: hostId, sdp: mine.localDescription.toJSON() });
-      } else if (m.t === 'ice') {
-        if (pc && pc.remoteDescription) pc.addIceCandidate(m.c).catch(() => {}); else pend.push(m.c);
-      }
-    }).subscribe((st) => { if (st === 'SUBSCRIBED') hello(); });
-    const iv = setInterval(hello, 4000);
-    const stop = () => { stopped = true; clearInterval(iv); clearTimeout(graceT); if (pc) pc.close(); sb.removeChannel(ch); };
-    stop.setQuality = (q) => { want = q; sendQ(); };
-    return stop;
-  }
-
-  /* 화질 단계: 시청자가 고르면 선생님 브라우저가 그 학생에게 보내는 영상만 줄여요 */
-  const QUALITY = {
-    auto: { label: '자동', br: 1000000 },
-    720: { label: '720p', h: 720, br: 1200000 },
-    480: { label: '480p', h: 480, br: 600000 },
-    360: { label: '360p (데이터 절약)', h: 360, br: 350000 },
-    240: { label: '240p (아주 느린 망)', h: 240, br: 150000, fps: 10 },
-    audio: { label: '소리만', off: true, br: 100000 },
-  };
-  const QORDER = ['auto', '720', '480', '360', '240', 'audio'];
-  function applyQuality(pc, key) {
-    const cfg = QUALITY[key] || QUALITY.auto;
-    pc.getSenders().forEach((sn) => {
-      if (!sn.track || sn.track.kind !== 'video') return;
-      const pr = sn.getParameters();
-      pr.encodings = pr.encodings && pr.encodings.length ? pr.encodings : [{}];
-      const e = pr.encodings[0];
-      e.active = !cfg.off;
-      e.maxBitrate = cfg.br;
-      const h = (sn.track.getSettings && sn.track.getSettings().height) || 0;
-      e.scaleResolutionDownBy = cfg.h && h > cfg.h ? h / cfg.h : 1;
-      if (cfg.fps) e.maxFramerate = cfg.fps; else delete e.maxFramerate;
-      sn.setParameters(pr).catch(() => {});
-    });
-  }
-
-  /* ---------- 되감기: 시청자 브라우저가 받은 방송을 5분 조각으로 잠깐 저장해 둬요 (서버 사용 없음) ---------- */
-  function makeDvr() {
-    const SEG = 300000; // 조각 길이 5분
-    const CAP = 300 * 1048576; // 기기 메모리 보호: 최대 약 300MB (넘으면 가장 오래된 조각부터 지움)
-    const segs = [];
-    let rec = null;
-    let strm = null;
-    let timer = null;
-    let deb = null;
-    let ntr = 0;
-    const ok = !!window.MediaRecorder;
-    const mimeOf = () => ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'].find((m) => MediaRecorder.isTypeSupported(m)) || '';
-    function open() {
-      try {
-        const mime = mimeOf();
-        const r = new MediaRecorder(strm, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 900000 });
-        const seg = { t0: Date.now(), t1: null, chunks: [], size: 0, type: r.mimeType || mime || 'video/webm', blob: null };
-        segs.push(seg);
-        r.ondataavailable = (e) => { if (e.data && e.data.size) { seg.chunks.push(e.data); seg.size += e.data.size; seg.blob = null; } };
-        r.onstop = () => { seg.t1 = Date.now(); };
-        r.start(1000);
-        rec = r;
-        clearTimeout(timer);
-        timer = setTimeout(rotate, SEG);
-        let total = segs.reduce((a, s) => a + s.size, 0);
-        while (segs.length > 1 && total > CAP) total -= segs.shift().size;
-      } catch (e) { rec = null; }
-    }
-    function rotate() {
-      if (!strm || !strm.active) return;
-      const old = rec;
-      open();
-      try { if (old && old.state !== 'inactive') old.stop(); } catch (e) { /* 무시 */ }
-    }
-    function finish() {
-      clearTimeout(timer);
-      if (rec && rec.state !== 'inactive') { try { rec.stop(); } catch (e) { /* 무시 */ } }
-      rec = null;
-    }
-    // 오디오·비디오 트랙이 따로 들어오므로 잠깐 기다렸다가 한 번에 시작해요
-    function attach(stream) {
-      if (!ok || !stream) return;
-      clearTimeout(deb);
-      deb = setTimeout(() => {
-        const n = stream.getTracks().length;
-        if (stream === strm && n === ntr && rec && rec.state === 'recording') return;
-        finish();
-        strm = stream;
-        ntr = n;
-        if (n) open();
-      }, 800);
-    }
-    const blob = (seg) => { if (!seg.blob) seg.blob = new Blob(seg.chunks, { type: seg.type }); return seg.blob; };
-    const avail = () => (segs.length ? Math.floor((Date.now() - segs[0].t0) / 1000) : 0);
-    // "라이브보다 behind 초 전" 위치 → 어느 조각의 몇 초인지
-    function locate(behind) {
-      if (!segs.length) return null;
-      const now = Date.now();
-      const target = now - behind * 1000;
-      for (const s of segs) {
-        const end = s.t1 || now;
-        if (target >= s.t0 && target <= end) return { seg: s, off: (target - s.t0) / 1000 };
-        if (target < s.t0) return { seg: s, off: 0 };
-      }
-      const last = segs[segs.length - 1];
-      return { seg: last, off: Math.max(0, (now - last.t0) / 1000 - 1) };
-    }
-    const next = (seg) => segs[segs.indexOf(seg) + 1] || null;
-    function dispose() { clearTimeout(deb); finish(); segs.length = 0; strm = null; }
-    return { ok, attach, blob, avail, locate, next, dispose, segs };
-  }
-
-  function startHost(sesId, stream, onCount) {
-    const hostId = 'h' + rand();
-    const peers = new Map();
-    const pend = new Map();
-    const qual = new Map();
-    const graces = new Map();
-    const ch = sb.channel(`live-${sesId}`, { config: { broadcast: { self: false } } });
-    const send = (m) => ch.send({ type: 'broadcast', event: 'sig', payload: { ...m, from: hostId } });
-    const count = () => onCount([...peers.values()].filter((pc) => pc.connectionState === 'connected').length, peers.size);
-    async function makePeer(pid) {
-      if (peers.has(pid)) peers.get(pid).close();
-      const pc = new RTCPeerConnection({ iceServers: ICE });
-      peers.set(pid, pc);
-      pend.set(pid, []);
-      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-      pc.onicecandidate = (e) => { if (e.candidate) send({ t: 'ice', to: pid, c: e.candidate.toJSON() }); };
-      pc.onconnectionstatechange = () => {
-        const st = pc.connectionState;
-        clearTimeout(graces.get(pid));
-        if (['failed', 'closed'].includes(st) && peers.get(pid) === pc) peers.delete(pid);
-        else if (st === 'disconnected') graces.set(pid, setTimeout(() => { if (peers.get(pid) === pc && pc.connectionState !== 'connected') { pc.close(); peers.delete(pid); count(); } }, 12000));
-        count();
-      };
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      applyQuality(pc, qual.get(pid) || 'auto');
-      send({ t: 'offer', to: pid, sdp: pc.localDescription.toJSON() });
-    }
-    ch.on('broadcast', { event: 'sig' }, async ({ payload: m }) => {
-      if (m.to && m.to !== hostId) return;
-      if (m.t === 'hello') makePeer(m.from).catch(() => {});
-      else if (m.t === 'q') {
-        qual.set(m.from, QUALITY[m.v] ? m.v : 'auto');
-        const pc = peers.get(m.from);
-        if (pc) applyQuality(pc, qual.get(m.from));
-      } else if (m.t === 'answer') {
-        const pc = peers.get(m.from);
-        if (!pc) return;
-        await pc.setRemoteDescription(m.sdp).catch(() => {});
-        (pend.get(m.from) || []).forEach((c) => pc.addIceCandidate(c).catch(() => {}));
-        pend.set(m.from, []);
-      } else if (m.t === 'ice') {
-        const pc = peers.get(m.from);
-        if (pc && pc.remoteDescription) pc.addIceCandidate(m.c).catch(() => {});
-        else if (pend.has(m.from)) pend.get(m.from).push(m.c);
-      }
-    }).subscribe((st) => { if (st === 'SUBSCRIBED') send({ t: 'host-up' }); });
-    const iv = setInterval(count, 2000);
-    return () => {
-      clearInterval(iv);
-      graces.forEach((t) => clearTimeout(t));
-      send({ t: 'host-down' });
-      setTimeout(() => { peers.forEach((pc) => pc.close()); peers.clear(); sb.removeChannel(ch); }, 400);
-    };
-  }
 
   function toast(msg, bad = false) {
     const t = document.createElement('div');
@@ -271,39 +58,12 @@
     return out;
   }
 
-  // 방송 주소 → 임베드 주소 (유튜브 영상/라이브/채널 주소, 또는 임베드 주소 그대로)
-  function embedUrl(u) {
-    const s = String(u || '').trim();
-    if (!s) return '';
-    if (/^[\w-]{11}$/.test(s)) return `https://www.youtube.com/embed/${s}?autoplay=1&rel=0`;
-    try {
-      const x = new URL(s);
-      let id = null;
-      if (x.hostname.includes('youtu.be')) id = x.pathname.slice(1).split('/')[0];
-      else if (x.searchParams.get('v')) id = x.searchParams.get('v');
-      else {
-        const m = x.pathname.match(/\/(embed|live|shorts)\/([\w-]+)/);
-        if (m && m[2] !== 'live_stream') id = m[2];
-        const c = x.pathname.match(/\/channel\/([\w-]+)/);
-        if (!id && c) return `https://www.youtube.com/embed/live_stream?channel=${c[1]}&autoplay=1`;
-      }
-      if (id) return `https://www.youtube.com/embed/${id}?autoplay=1&rel=0`;
-      if (x.protocol === 'https:') return s;
-    } catch (e) { /* 무시 */ }
-    return '';
-  }
-  const videoHtml = (url, live, ended) => {
-    const src = embedUrl(url);
-    if (src) return `<div class="vwrap"><iframe src="${esc(src)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe></div>`;
-    return `<div class="vwrap"><div class="vph"><div>${live ? '방송 주소가 아직 없어요' : ended ? '다시보기 주소가 아직 없어요' : '📡 방송 준비 중이에요<br><span class="small">선생님이 방송을 시작하면 여기에 나와요</span>'}</div></div></div>`;
-  };
-
   /* ---------- 로그인 ---------- */
   function renderAuth() {
     clearTimers();
     app.innerHTML = `
       <div class="auth-wrap"><div class="card auth">
-        <h1 class="logo">🎥 PyNest Live</h1>
+        <h1 class="logo">📡 PyNest Live</h1>
         <p class="muted center">PyNest 아이디로 로그인하세요</p>
         <form id="authForm">
           <label>ID<input type="text" id="aid" autocomplete="username" autocapitalize="none" required></label>
@@ -331,7 +91,7 @@
   function renderShell() {
     app.innerHTML = `
       <header class="top">
-        <a class="brand" href="#/">🎥 PyNest Live</a>
+        <a class="brand" href="#/">📡 PyNest Live</a>
         <div class="spacer"></div>
         <a class="ghost btnlike" href="../" style="padding:6px 10px">← PyNest</a>
         ${isAdmin() ? '<a class="ghost btnlike" href="#/admin" style="padding:6px 10px">🛠 관리</a>' : ''}
@@ -354,7 +114,7 @@
     const v = $('#view');
     const tok = ++navTok;
     v.innerHTML = '<p class="loading">불러오는 중…</p>';
-    if (!tierCan('live')) { v.innerHTML = '<div class="card pad center"><h2>🔒 이용할 수 없어요</h2><p class="muted">내 등급(SOLVER)에서는 라이브를 볼 수 없어요.</p></div>'; return; }
+    if (!tierCan('live_problem')) { v.innerHTML = '<div class="card pad center"><h2>🔒 이용할 수 없어요</h2><p class="muted">내 등급에서는 라이브 문제를 풀 수 없어요.</p></div>'; return; }
     try {
       let r;
       if (a === 's') r = await pageSession(b);
@@ -376,33 +136,27 @@
     const live = data.filter((s) => s.is_live);
     const rest = data.filter((s) => !s.is_live);
     const liveHtml = live.length ? live.map((s) => `<div class="card" style="border-color:#dc2626">
-        <div class="live-head"><span class="badge live">● LIVE</span><h2>${esc(s.title)}</h2></div>
-        <a class="primary btnlike" href="#/s/${s.id}">입장하기 →</a></div>`).join('')
-      : '<div class="card center pad"><h2>📡 지금은 방송 중이 아니에요</h2><p class="muted">선생님이 방송을 시작하면 여기에 입장 버튼이 나와요.</p></div>';
-    const list = rest.length ? `<div class="card" style="padding:0"><div style="padding:14px 14px 4px"><b>지난 방송 · 다시보기</b></div>${rest.map((s) => `<div class="sessrow">
-        <div><b>${esc(s.title)}</b> <span class="muted small">${s.started_at ? fmt(s.started_at) : fmt(s.created_at)}</span>${s.ended_at || s.replay_url ? '' : ' <span class="badge warn">준비 중</span>'}</div>
-        <a class="ghost btnlike" href="#/s/${s.id}" style="padding:6px 12px">${s.ended_at || s.replay_url ? '다시보기 · 문제' : '열기'}</a></div>`).join('')}</div>` : '';
+        <div class="live-head"><span class="badge live">● 진행 중</span><h2>${esc(s.title)}</h2></div>
+        <a class="primary btnlike" href="#/s/${s.id}">문제 풀러 가기 →</a></div>`).join('')
+      : '<div class="card center pad"><h2>📡 지금 진행 중인 수업이 없어요</h2><p class="muted">수업 중에 선생님이 문제를 열면 여기에 입장 버튼이 나와요. 강의는 구글 미트로 들어요.</p></div>';
+    const list = rest.length ? `<div class="card" style="padding:0"><div style="padding:14px 14px 4px"><b>지난 수업 문제</b></div>${rest.map((s) => `<div class="sessrow">
+        <div><b>${esc(s.title)}</b> <span class="muted small">${s.started_at ? fmt(s.started_at) : fmt(s.created_at)}</span>${s.ended_at ? '' : ' <span class="badge warn">준비 중</span>'}</div>
+        <a class="ghost btnlike" href="#/s/${s.id}" style="padding:6px 12px">${s.ended_at ? '문제 다시 보기' : '열기'}</a></div>`).join('')}</div>` : '';
     return [liveHtml + list];
   }
 
-  /* ---------- 학생 : 라이브 화면 ---------- */
+  /* ---------- 학생 : 라이브 문제 화면 ---------- */
   async function pageSession(rawId) {
     const sid = Number(rawId);
     const { data: ses, error } = await sb.from('live_sessions').select('*').eq('id', sid).maybeSingle();
     if (error) throw error;
-    if (!ses) return ['<div class="card pad center">방송을 찾을 수 없어요.</div>'];
+    if (!ses) return ['<div class="card pad center">수업을 찾을 수 없어요.</div>'];
     return [`
-      <div class="live-grid">
-        <section class="card" id="vcol">
-          <div class="live-head"><span id="liveBadge"></span><h2>${esc(ses.title)}</h2></div>
-          <div id="video"></div>
-          <p class="muted small" id="vnote" style="margin:8px 0 0"></p>
-        </section>
-        ${tierCan('live_problem') ? `<section class="card" id="pcol">
-          <div class="ptabs" id="ptabs"></div>
-          <div id="pview" class="live-prob"><p class="muted">선생님이 문제를 열면 여기에 나와요 ✍️</p></div>
-        </section>` : ''}
-      </div>`, (v, tok) => bindSession(v, tok, ses)];
+      <section class="card live-one" id="pcol">
+        <div class="live-head"><span id="liveBadge"></span><h2>${esc(ses.title)}</h2></div>
+        <div class="ptabs" id="ptabs"></div>
+        <div id="pview" class="live-prob"><p class="muted">선생님이 문제를 열면 여기에 나와요 ✍️</p></div>
+      </section>`, (v, tok) => bindSession(v, tok, ses)];
   }
 
   function bindSession(v, tok, ses0) {
@@ -411,140 +165,18 @@
     let subs = [];
     let sel = null;
     let sig = '';
-    let vsig = '';
     const seen = new Set();
     let first = true;
     const drafts = new Map();
     const memo = new Map();
     const sent = new Map(); // 문제별로 마지막에 낸 답 (자동 제출 중복 방지)
 
-    let stopViewer = null;
-    cleanups.push(() => { if (stopViewer) stopViewer(); });
-    const drawVideo = () => {
-      const s = `${ses.stream_url}|${ses.replay_url}|${ses.is_live}|${ses.ended_at}`;
-      if (s === vsig) return;
-      vsig = s;
-      if (stopViewer) { stopViewer(); stopViewer = null; }
-      const direct = ses.stream_url === WEBRTC;
-      const replay = !ses.is_live && (ses.ended_at || ses.replay_url);
-      $('#liveBadge', v).innerHTML = ses.is_live ? '<span class="badge live">● LIVE</span>' : replay ? '<span class="badge">다시보기</span>' : '<span class="badge warn">준비 중</span>';
-      if (direct && ses.is_live) {
-        let savedQ = 'auto';
-        try { savedQ = localStorage.getItem('golive_q') || 'auto'; } catch (e) { /* 무시 */ }
-        if (!QUALITY[savedQ]) savedQ = 'auto';
-        const dvr = makeDvr();
-        $('#video', v).innerHTML = `<div class="vwrap"><video id="lv" autoplay playsinline muted controls></video><video id="rv" playsinline controls hidden></video><div class="vph" id="vstat">📡 방송에 연결하는 중…</div></div>
-          <div class="dvr">
-            <div class="dvr-row">
-              <button class="ghost" id="unm">🔊 소리 켜기</button>
-              ${dvr.ok ? '<button class="ghost" id="rb30" title="30초 전으로">⏪ 30초</button><button class="ghost" id="rb10" title="10초 전으로">⏪ 10초</button><button class="ghost" id="rf10" title="10초 앞으로">10초 ⏩</button><button class="primary" id="golv">● 라이브로</button>' : ''}
-              <label class="qsel">화질 <select id="qsel">${QORDER.map((k) => `<option value="${k}" ${k === savedQ ? 'selected' : ''}>${QUALITY[k].label}</option>`).join('')}</select></label>
-            </div>
-            ${dvr.ok ? '<div class="dvr-row"><input type="range" id="dseek" min="0" max="0" value="0" step="1" disabled><span id="dpos" class="muted small">LIVE</span></div>' : '<p class="muted small" style="margin:6px 0 0">이 브라우저는 되감기를 지원하지 않아요 (최신 크롬 권장)</p>'}
-          </div>`;
-        const lv = $('#lv', v);
-        const rv = $('#rv', v);
-        let mode = 'live';
-        let curSeg = null;
-        let curUrl = '';
-        let prevMuted = true;
-        let seeking = false;
-        const mm = (sec) => { sec = Math.max(0, Math.round(sec)); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; };
-        const behindNow = () => (mode === 'live' || !curSeg ? 0 : Math.max(0, (Date.now() - (curSeg.t0 + rv.currentTime * 1000)) / 1000));
-        const goLive = () => {
-          if (mode === 'live') return;
-          mode = 'live';
-          rv.pause();
-          rv.hidden = true;
-          if (curUrl) { URL.revokeObjectURL(curUrl); curUrl = ''; }
-          rv.removeAttribute('src');
-          lv.muted = prevMuted;
-          lv.play().catch(() => {});
-          paint();
-        };
-        const loadSeg = (seg, off) => new Promise((res) => {
-          if (curUrl) URL.revokeObjectURL(curUrl);
-          curUrl = URL.createObjectURL(dvr.blob(seg));
-          curSeg = seg;
-          rv.onloadedmetadata = () => {
-            const go = () => {
-              const d = Number.isFinite(rv.duration) ? rv.duration : off + 1;
-              rv.currentTime = Math.max(0, Math.min(off, d - 0.3));
-              rv.play().catch(() => {});
-              res();
-            };
-            if (!Number.isFinite(rv.duration)) { // MediaRecorder 파일은 길이 정보가 없어서 한번 끝까지 보내 길이를 알아내요
-              rv.ontimeupdate = () => { rv.ontimeupdate = null; go(); };
-              rv.currentTime = 1e101;
-            } else go();
-          };
-          rv.src = curUrl;
-        });
-        const rewindTo = async (behind) => {
-          const maxB = dvr.avail();
-          behind = Math.max(0, Math.min(behind, maxB));
-          if (behind < 2) { goLive(); return; }
-          const loc = dvr.locate(behind);
-          if (!loc) return;
-          seeking = true;
-          if (mode === 'live') { prevMuted = lv.muted; lv.muted = true; }
-          mode = 'rew';
-          rv.hidden = false;
-          rv.muted = false;
-          await loadSeg(loc.seg, loc.off);
-          seeking = false;
-          paint();
-        };
-        rv.onended = () => {
-          const nx = curSeg && dvr.next(curSeg);
-          if (nx) loadSeg(nx, 0); else goLive();
-        };
-        const sk = $('#dseek', v);
-        const paint = () => {
-          if (!sk) return;
-          const a = dvr.avail();
-          const b = behindNow();
-          sk.disabled = a < 6;
-          sk.max = String(a);
-          if (!seeking && document.activeElement !== sk) sk.value = String(Math.max(0, a - b));
-          $('#dpos', v).textContent = mode === 'live' ? `LIVE · 되감기 ${mm(a)}` : `라이브보다 ${mm(b)} 전`;
-          $('#golv', v).hidden = mode === 'live';
-        };
-        if (sk) {
-          sk.onchange = () => rewindTo(dvr.avail() - Number(sk.value));
-          $('#rb30', v).onclick = () => rewindTo(behindNow() + 30);
-          $('#rb10', v).onclick = () => rewindTo(behindNow() + 10);
-          $('#rf10', v).onclick = () => rewindTo(behindNow() - 10);
-          $('#golv', v).onclick = goLive;
-          $('#golv', v).hidden = true;
-        }
-        const posIv = setInterval(paint, 700);
-        $('#unm', v).onclick = () => { prevMuted = false; if (mode === 'live') { lv.muted = false; lv.play().catch(() => {}); } $('#unm', v).hidden = true; };
-        const stopV = startViewer(ses.id, lv, (st, strm) => {
-          const el = $('#vstat', v);
-          if (!el) return;
-          el.hidden = st === 'live';
-          el.innerHTML = st === 'ended' ? '방송이 잠시 멈췄어요' : st === 'retry' ? '🔄 다시 연결하는 중…' : '📡 방송에 연결하는 중…';
-          if (st === 'live' && strm) dvr.attach(strm);
-        }, savedQ);
-        $('#qsel', v).onchange = (e) => {
-          const q = e.target.value;
-          stopV.setQuality(q);
-          try { localStorage.setItem('golive_q', q); } catch (er) { /* 무시 */ }
-          toast(`화질: ${QUALITY[q].label}`);
-        };
-        stopViewer = () => {
-          stopV();
-          clearInterval(posIv);
-          dvr.dispose();
-          if (curUrl) URL.revokeObjectURL(curUrl);
-        };
-      } else if (direct) {
-        $('#video', v).innerHTML = videoHtml(replay ? ses.replay_url : '', false, replay);
-      } else {
-        $('#video', v).innerHTML = videoHtml(replay ? (ses.replay_url || ses.stream_url) : ses.stream_url, ses.is_live, replay);
-      }
-      $('#vnote', v).textContent = ses.is_live ? (direct ? '선생님 화면이 직접 연결돼요. 소리가 안 나면 "소리 켜기"를, 놓친 부분은 ⏪ 버튼이나 아래 막대로 되감아 보세요. (되감기는 내가 입장한 뒤부터 저장돼요)' : '영상이 몇 초 늦게 보일 수 있어요. 문제는 방송과 상관없이 바로 풀 수 있어요.') : '';
+    let bsig = '';
+    const drawBadge = () => {
+      const s = `${ses.is_live}|${ses.ended_at}`;
+      if (s === bsig) return;
+      bsig = s;
+      $('#liveBadge', v).innerHTML = ses.is_live ? '<span class="badge live">● 진행 중</span>' : ses.ended_at ? '<span class="badge">종료됨</span>' : '<span class="badge warn">준비 중</span>';
     };
 
     const mySubs = (pid) => subs.filter((s) => s.problem_id === pid);
@@ -661,7 +293,7 @@
       if (sr.data) ses = sr.data;
       if (pr.data) probs = pr.data;
       if (ur.data) subs = ur.data;
-      drawVideo();
+      drawBadge();
       if (!lp) { first = false; return; }
       const opened = probs.filter((p) => p.status === 'open' && !seen.has(p.id));
       probs.forEach((p) => seen.add(p.id));
@@ -689,34 +321,33 @@
     every(beat, 20000);
   }
 
-  /* ---------- 관리자 : 방송 목록 ---------- */
+  /* ---------- 관리자 : 수업 목록 ---------- */
   async function pageAdmin() {
     const { data, error } = await sb.from('live_sessions').select('*').order('id', { ascending: false });
     if (error) throw error;
     return [`
       <div class="card">
-        <div class="live-head"><h2>🛠 라이브 관리</h2><span class="spacer"></span><button class="primary" id="newS">＋ 새 방송 만들기</button></div>
-        <p class="muted small" style="margin:0">방송(회차)마다 문제를 따로 만들어요. 방송을 만들고 → 문제를 올리고 → OBS로 송출하면서 문제를 열어요.</p>
+        <div class="live-head"><h2>🛠 라이브 문제 관리</h2><span class="spacer"></span><button class="primary" id="newS">＋ 새 수업 만들기</button></div>
+        <p class="muted small" style="margin:0">수업(회차)마다 문제를 따로 만들어요. 수업을 만들고 → 문제를 올리고 → 구글 미트로 강의하면서 [수업 시작] 후 문제를 하나씩 열어요.</p>
       </div>
       <div class="card" style="padding:0">${data.length ? data.map((s) => `<div class="sessrow">
-        <div>${s.is_live ? '<span class="badge live">● LIVE</span> ' : ''}<b>${esc(s.title)}</b> <span class="muted small">${fmt(s.created_at)}</span></div>
+        <div>${s.is_live ? '<span class="badge live">● 진행 중</span> ' : ''}<b>${esc(s.title)}</b> <span class="muted small">${fmt(s.created_at)}</span></div>
         <div><a class="primary btnlike" href="#/admin/${s.id}" style="padding:6px 12px">관리 콘솔</a>
           <a class="ghost btnlike" href="#/s/${s.id}" style="padding:6px 12px">학생 화면</a>
-          <button class="ghost" data-delS="${s.id}">🗑</button></div></div>`).join('') : '<p class="muted center pad">아직 방송이 없어요.</p>'}</div>`,
+          <button class="ghost" data-delS="${s.id}">🗑</button></div></div>`).join('') : '<p class="muted center pad">아직 수업이 없어요.</p>'}</div>`,
     (v) => {
       $('#newS', v).onclick = () => {
-        const m = modal(`<h3>새 방송</h3><form id="f"><label>제목<input type="text" id="t" placeholder="예: 10/26 수업 · 반복문" required></label>
-          <label>방송 주소 (선택 · 나중에 넣어도 돼요)<input type="text" id="u" placeholder="유튜브 라이브 주소"></label>
+        const m = modal(`<h3>새 수업</h3><form id="f"><label>제목<input type="text" id="t" placeholder="예: 12/5 수업 · 리스트" required></label>
           <div class="form-actions"><button class="primary">만들기</button></div></form>`);
         $('#f', m.el).onsubmit = async (e) => {
           e.preventDefault();
-          const { data: d, error: er } = await sb.from('live_sessions').insert({ title: $('#t', m.el).value.trim(), stream_url: $('#u', m.el).value.trim() || null }).select('id').single();
+          const { data: d, error: er } = await sb.from('live_sessions').insert({ title: $('#t', m.el).value.trim() }).select('id').single();
           if (er) return toast('만들지 못했어요 (update6.sql 실행했나요?)', true);
           m.close(); location.hash = `#/admin/${d.id}`;
         };
       };
       v.querySelectorAll('[data-delS]').forEach((b) => (b.onclick = async () => {
-        if (!confirm('이 방송과 문제, 학생 제출을 모두 삭제할까요? 되돌릴 수 없어요.')) return;
+        if (!confirm('이 수업과 문제, 학생 제출을 모두 삭제할까요? 되돌릴 수 없어요.')) return;
         const { error: er } = await sb.from('live_sessions').delete().eq('id', Number(b.dataset.dels));
         if (er) return toast('삭제하지 못했어요', true);
         route();
@@ -724,18 +355,17 @@
     }];
   }
 
-  /* ---------- 관리자 : 방송 콘솔 (송출 설정 · 문제 · 실시간 현황) ---------- */
+  /* ---------- 관리자 : 수업 콘솔 (수업 시작·종료 · 문제 · 실시간 현황) ---------- */
   const PSTAT = { draft: '초안', open: '진행 중', closed: '마감' };
 
   async function pageConsole(rawId) {
     const sid = Number(rawId);
     const { data: ses0, error } = await sb.from('live_sessions').select('*').eq('id', sid).maybeSingle();
     if (error) throw error;
-    if (!ses0) return ['<div class="card pad center">방송을 찾을 수 없어요.</div>'];
+    if (!ses0) return ['<div class="card pad center">수업을 찾을 수 없어요.</div>'];
     return [`
-      <p><a href="#/admin">← 방송 목록</a></p>
+      <p><a href="#/admin">← 수업 목록</a></p>
       <div class="card" id="cfg"></div>
-      <div class="card" id="bc"></div>
       <div class="card" id="plist"></div>
       <div class="card" id="mon"></div>`, (v, tok) => bindConsole(v, tok, ses0)];
   }
@@ -751,7 +381,7 @@
     let allStudents = false;
     const drawn = { cfg: '', plist: '' };
 
-    /* --- 송출 설정 --- */
+    /* --- 수업 설정 --- */
     async function patchSes(o, msg) {
       const { data, error } = await sb.from('live_sessions').update(o).eq('id', ses.id).select().maybeSingle();
       if (error) { toast('저장하지 못했어요', true); return false; }
@@ -761,215 +391,33 @@
       if (msg) toast(msg);
       return true;
     }
-    async function endAll() {
-      await sb.from('live_problems').update({ status: 'closed' }).eq('session_id', ses.id).eq('status', 'open');
-      await patchSes({ is_live: false, ended_at: new Date().toISOString(), replay_url: ses.replay_url || (ses.stream_url === WEBRTC ? null : ses.stream_url) }, '방송을 종료했어요');
-      refresh();
-    }
-    let bc = LIVE && LIVE.sesId === ses.id ? LIVE : null;
     const drawCfg = () => {
-      const key = JSON.stringify([ses.title, ses.stream_url, ses.replay_url, ses.is_live, ses.ended_at]);
+      const key = JSON.stringify([ses.title, ses.is_live, ses.ended_at]);
       if (drawn.cfg === key) return;
       drawn.cfg = key;
       $('#cfg', v).innerHTML = `
-        <div class="live-head">${ses.is_live ? '<span class="badge live">● LIVE</span>' : ses.ended_at ? '<span class="badge">종료됨</span>' : '<span class="badge warn">방송 전</span>'}<h2>${esc(ses.title)}</h2></div>
-        <div class="grid2">
-          <label>제목<input type="text" id="cT" value="${esc(ses.title)}"></label>
-          <label>방송 주소 (유튜브 라이브 / 채널 주소)<input type="text" id="cU" value="${esc(ses.stream_url || '')}" placeholder="https://www.youtube.com/watch?v=…  또는 …/channel/UC…"></label>
-        </div>
-        <label>다시보기(녹화) 주소 <span class="muted small">— 비우면 방송 주소를 그대로 써요. 방송이 끝난 뒤 유튜브에 올라온 영상 주소를 넣으면 돼요</span>
-          <input type="text" id="cR" value="${esc(ses.replay_url || '')}"></label>
+        <div class="live-head">${ses.is_live ? '<span class="badge live">● 진행 중</span>' : ses.ended_at ? '<span class="badge">종료됨</span>' : '<span class="badge warn">시작 전</span>'}<h2>${esc(ses.title)}</h2></div>
+        <label>제목<input type="text" id="cT" value="${esc(ses.title)}"></label>
         <div class="form-actions">
           <button class="ghost" id="cSave">💾 저장</button>
-          ${ses.is_live ? '<button class="danger-btn" id="cEnd">⏹ 방송 종료</button>' : '<button class="primary" id="cStart">🔴 방송 시작 (학생에게 열기)</button>'}
+          ${ses.is_live ? '<button class="danger-btn" id="cEnd">⏹ 수업 종료</button>' : '<button class="primary" id="cStart">🔴 수업 시작 (학생에게 열기)</button>'}
           <a class="ghost btnlike" href="#/s/${ses.id}" target="_blank" rel="noopener">학생 화면 보기 ↗</a>
         </div>
-        <details style="margin-top:10px"><summary><b>📡 OBS로 방송하고 녹화하는 방법</b></summary>
-          <ol class="help-steps small">
-            <li><b>유튜브 스튜디오</b> → 만들기 → <b>라이브 스트리밍</b> → 스트림 키를 복사해요. 공개 범위는 <b>일부 공개</b>로 하면 링크를 아는 사람만 볼 수 있어요.</li>
-            <li><b>OBS</b> → 설정 → 방송 → 서비스 <code>YouTube - RTMPS</code> → 스트림 키 붙여넣기.</li>
-            <li>OBS에서 <b>방송 시작</b>. 유튜브 스튜디오에서 <b>라이브 시작</b>을 눌러요.</li>
-            <li>위 <b>방송 주소</b> 칸에 라이브 영상 주소를 붙여넣고 <b>저장</b> → <b>방송 시작(학생에게 열기)</b>. (<code>/channel/채널ID</code> 주소를 넣으면 매번 주소를 안 바꿔도 돼요)</li>
-            <li><b>녹화</b>: 유튜브가 방송 끝나면 자동으로 영상을 남겨요(다시보기). 따로 파일로도 남기려면 OBS 설정 → 출력 → 녹화 경로를 정하고 <b>녹화 시작</b>을 같이 눌러요.</li>
-            <li>방송이 끝나면 <b>방송 종료</b>를 눌러요. 열려 있던 문제는 자동으로 마감되고, 학생들은 다시보기 영상으로 복습할 수 있어요.</li>
-          </ol></details>`;
+        <p class="muted small" style="margin-bottom:0">강의는 구글 미트로 하고, 여기서는 문제만 열고 닫아요. [수업 시작]을 누르면 학생 라이브 화면에 입장 버튼이 생기고 접속 중인 학생이 아래 현황에 보여요.</p>`;
       const q = (s) => $(s, $('#cfg', v));
       const patch = patchSes;
-      const vals = () => ({ title: q('#cT').value.trim() || ses.title, stream_url: q('#cU').value.trim() || null, replay_url: q('#cR').value.trim() || null });
+      const vals = () => ({ title: q('#cT').value.trim() || ses.title });
       q('#cSave').onclick = () => patch(vals(), '저장했어요');
       const st = q('#cStart');
-      if (st) st.onclick = () => patch({ ...vals(), is_live: true, started_at: ses.started_at || new Date().toISOString(), ended_at: null }, '방송을 시작했어요. 학생들이 입장할 수 있어요');
+      if (st) st.onclick = () => patch({ ...vals(), is_live: true, started_at: ses.started_at || new Date().toISOString(), ended_at: null }, '수업을 시작했어요. 학생들이 입장할 수 있어요');
       const en = q('#cEnd');
       if (en) en.onclick = async () => {
-        if (!confirm('방송을 종료할까요? 열려 있는 문제는 마감돼요.')) return;
-        if (bc) { await bc.stop(); return; }
-        const o = vals();
+        if (!confirm('수업을 종료할까요? 열려 있는 문제는 마감돼요.')) return;
         await sb.from('live_problems').update({ status: 'closed' }).eq('session_id', ses.id).eq('status', 'open');
-        await patch({ ...o, is_live: false, ended_at: new Date().toISOString(), replay_url: o.replay_url || o.stream_url }, '방송을 종료했어요');
+        await patch({ ...vals(), is_live: false, ended_at: new Date().toISOString() }, '수업을 종료했어요');
         refresh();
       };
     };
-
-    /* --- 사이트에서 바로 방송 (WebRTC) --- */
-    const drawBc = (fileLink = '') => {
-      const on = !!bc;
-      $('#bc', v).innerHTML = `
-        <div class="live-head"><h2>📹 사이트에서 바로 방송하기</h2>${on ? '<span class="badge live">● 송출 중</span>' : ''}</div>
-        <p class="muted small" style="margin-top:0">유튜브 없이 이 화면에서 바로 방송해요. <b>방송하는 동안 이 탭을 닫거나 새로고침하지 마세요.</b> 라이브 사이트 안에서 다른 메뉴로 가는 건 괜찮아요. 다른 일은 <b>새 탭·새 창</b>에서 하세요. (폰은 화면 공유가 안 되고 백그라운드에서 멈출 수 있어서 컴퓨터를 권해요)</p>
-        <div class="grid2">
-          <div>
-            <label style="margin:0"><input type="radio" name="bcSrc" value="screen" checked ${on ? 'disabled' : ''} style="width:auto"> 🖥 화면 공유 <span class="muted small">(화면·창·탭 선택)</span></label>
-            <label style="margin:0 0 0 22px"><input type="checkbox" id="bcSys" checked ${on ? 'disabled' : ''} style="width:auto"> 컴퓨터 소리도 같이 <span class="muted small">(크롬에서 "소리 공유" 체크)</span></label>
-            <label style="margin:6px 0 0"><input type="radio" name="bcSrc" value="cam" ${on ? 'disabled' : ''} style="width:auto"> 🎥 카메라 / <b>OBS 가상 카메라</b></label>
-            <select id="bcCam" ${on ? 'disabled' : ''} style="margin-left:22px;width:calc(100% - 22px)"><option value="">기본 카메라</option></select>
-          </div>
-          <div>
-            <label style="margin:0"><input type="checkbox" id="bcMic" checked ${on ? 'disabled' : ''} style="width:auto"> 🎤 마이크</label>
-            <select id="bcMicSel" ${on ? 'disabled' : ''} style="margin-left:22px;width:calc(100% - 22px)"><option value="">기본 마이크</option></select>
-            <label style="margin:10px 0 0"><input type="checkbox" id="bcRec" checked ${on ? 'disabled' : ''} style="width:auto"> ⏺ 방송하면서 내 컴퓨터에 녹화(.webm)</label>
-          </div>
-        </div>
-        <video id="bcPrev" muted autoplay playsinline style="width:100%;max-width:420px;background:#000;border-radius:10px;margin-top:10px;${on ? '' : 'display:none'}"></video>
-        <div class="form-actions">
-          ${on ? '<button class="danger-btn" id="bcStop">⏹ 사이트 방송 종료</button>' : '<button class="primary" id="bcStart">▶ 사이트 방송 시작</button><button class="ghost" id="bcDev">🔄 카메라·마이크 목록 새로고침</button>'}
-          <span id="bcN" class="muted small">${on ? '시청 0명' : ''}</span>
-        </div>
-        ${fileLink}
-        <details style="margin-top:8px"><summary class="small"><b>이 방식의 한계</b></summary>
-          <ul class="small help-steps"><li>학생 화면으로 <b>내 컴퓨터에서 직접</b> 영상을 보내는 방식이라(서버 없음) 동시에 약 <b>20명 안팎</b>까지 안정적이에요. 내 인터넷 업로드 속도가 중요해요 (학생 1명당 약 1Mbps).</li>
-          <li>학교 와이파이처럼 막힌 망에서는 연결이 안 될 수 있어요. 그럴 땐 <code>config.js</code> 에 TURN 서버(<code>ICE_SERVERS</code>)를 넣으세요. 학생이 느리면 시청 화면의 <b>화질</b>을 낮추게 하세요.</li><li>되감기는 각 학생 브라우저에 최근 방송이 저장돼서 되는 거예요. 입장하기 <b>전</b> 내용은 되감을 수 없고, 전체는 종료 후 녹화 파일(다시보기)로 보세요.</li>
-          <li>다시보기: 종료하면 녹화 파일(.webm)이 내려받아져요. 유튜브 등에 올린 뒤 위 "다시보기 주소"에 넣으면 학생들이 볼 수 있어요.</li></ul></details>`;
-      const q = (x) => $(x, $('#bc', v));
-      const fillDev = async () => {
-        try {
-          const dv = await navigator.mediaDevices.enumerateDevices();
-          const opt = (k, d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `${k} ${i + 1}`)}</option>`;
-          q('#bcCam').innerHTML = '<option value="">기본 카메라</option>' + dv.filter((d) => d.kind === 'videoinput').map((d, i) => opt('카메라', d, i)).join('');
-          q('#bcMicSel').innerHTML = '<option value="">기본 마이크</option>' + dv.filter((d) => d.kind === 'audioinput').map((d, i) => opt('마이크', d, i)).join('');
-        } catch (e) { /* 무시 */ }
-      };
-      if (!on) fillDev();
-      if (q('#bcDev')) q('#bcDev').onclick = async () => {
-        try { (await navigator.mediaDevices.getUserMedia({ audio: true, video: true })).getTracks().forEach((t) => t.stop()); } catch (e) { toast('카메라·마이크 사용을 허용해 주세요', true); }
-        fillDev();
-      };
-      if (q('#bcStart')) q('#bcStart').onclick = startBroadcast;
-      if (on) { q('#bcStop').onclick = () => bc.stop(); q('#bcPrev').srcObject = bc.stream; }
-    };
-
-    async function startBroadcast() {
-      if (LIVE) return toast('이미 사이트 방송이 진행 중이에요', true);
-      if (!navigator.mediaDevices || !window.RTCPeerConnection) return toast('이 브라우저는 방송을 지원하지 않아요. 최신 크롬을 쓰세요', true);
-      const q = (x) => $(x, $('#bc', v));
-      const src = q('input[name="bcSrc"]:checked').value;
-      const opened = [];
-      const atracks = [];
-      let vtrack = null;
-      try {
-        if (src === 'screen') {
-          const d = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 }, width: { max: 1920 } }, audio: q('#bcSys').checked });
-          opened.push(d);
-          [vtrack] = d.getVideoTracks();
-          if ('contentHint' in vtrack) vtrack.contentHint = 'detail';
-          d.getAudioTracks().forEach((t) => atracks.push(t));
-        } else {
-          const id = q('#bcCam').value;
-          const c = await navigator.mediaDevices.getUserMedia({ video: { ...(id ? { deviceId: { exact: id } } : {}), width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } } });
-          opened.push(c);
-          [vtrack] = c.getVideoTracks();
-        }
-        if (q('#bcMic').checked) {
-          const id = q('#bcMicSel').value;
-          const m = await navigator.mediaDevices.getUserMedia({ audio: { ...(id ? { deviceId: { exact: id } } : {}), echoCancellation: true, noiseSuppression: true } });
-          opened.push(m);
-          m.getAudioTracks().forEach((t) => atracks.push(t));
-        }
-      } catch (e) {
-        opened.forEach((st) => st.getTracks().forEach((t) => t.stop()));
-        return toast(e && e.name === 'NotAllowedError' ? '화면·카메라·마이크 사용이 허용되지 않았어요' : '장치를 열지 못했어요: ' + (e.message || e), true);
-      }
-      let actx = null;
-      let atrack = atracks[0] || null;
-      if (atracks.length > 1) {
-        actx = new (window.AudioContext || window.webkitAudioContext)();
-        const dest = actx.createMediaStreamDestination();
-        atracks.forEach((t) => actx.createMediaStreamSource(new MediaStream([t])).connect(dest));
-        [atrack] = dest.stream.getAudioTracks();
-      }
-      const stream = new MediaStream([vtrack, ...(atrack ? [atrack] : [])]);
-      const recOn = q('#bcRec').checked && window.MediaRecorder;
-      const ok = await patchSes({ stream_url: WEBRTC, is_live: true, started_at: ses.started_at || new Date().toISOString(), ended_at: null }, '사이트 방송을 시작했어요. 학생들이 입장할 수 있어요');
-      if (!ok) { opened.forEach((st) => st.getTracks().forEach((t) => t.stop())); return; }
-      const stopHost = startHost(ses.id, stream, (n, total) => { const el = $('#bcN', v); if (el) el.textContent = `시청 ${n}명 (연결 시도 ${total}명)`; });
-      let rec = null;
-      const chunks = [];
-      if (recOn) {
-        try {
-          const mime = ['video/webm;codecs=vp8,opus', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m));
-          rec = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 1500000 });
-          rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-          rec.start(5000);
-        } catch (e) { rec = null; }
-      }
-      // 방송 중 화면이 꺼지거나 컴퓨터가 잠들지 않게
-      let wl = null;
-      const lock = async () => { try { if (navigator.wakeLock && !done) wl = await navigator.wakeLock.request('screen'); } catch (e) { /* 무시 */ } };
-      const onVis = () => { if (document.visibilityState === 'visible') lock(); };
-      const sid = ses.id;
-      const sTitle = ses.title;
-      const rpl = ses.replay_url || null;
-      let done = false;
-      lock();
-      document.addEventListener('visibilitychange', onVis);
-      const stop = async () => {
-        if (done) return;
-        done = true;
-        document.removeEventListener('visibilitychange', onVis);
-        if (wl) { wl.release().catch(() => {}); wl = null; }
-        window.onbeforeunload = null;
-        stopHost();
-        let link = '';
-        if (rec && rec.state !== 'inactive') {
-          await new Promise((res) => { rec.onstop = res; rec.stop(); });
-        }
-        if (chunks.length) {
-          const blob = new Blob(chunks, { type: 'video/webm' });
-          const url = URL.createObjectURL(blob);
-          const name = `${(sTitle || 'live').replace(/[\\/:*?"<>|\s]+/g, '_')}_${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.webm`;
-          const a = document.createElement('a');
-          a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
-          link = `<div class="card" style="margin:10px 0 0"><b>⏺ 녹화 파일</b> <span class="muted small">(${(blob.size / 1048576).toFixed(0)}MB · 자동으로 내려받지 않았다면 눌러 주세요)</span><br><a class="primary btnlike" href="${url}" download="${esc(name)}" style="margin-top:6px">💾 ${esc(name)}</a></div>`;
-        }
-        opened.forEach((st) => st.getTracks().forEach((t) => t.stop()));
-        stream.getTracks().forEach((t) => t.stop());
-        if (actx) actx.close().catch(() => {});
-        LIVE = null;
-        // 콘솔을 닫았거나 다른 페이지에 있어도 끝낼 수 있게 화면과 무관하게 직접 저장해요
-        await sb.from('live_problems').update({ status: 'closed' }).eq('session_id', sid).eq('status', 'open');
-        await sb.from('live_sessions').update({ is_live: false, ended_at: new Date().toISOString(), replay_url: rpl }).eq('id', sid);
-        toast('방송을 종료했어요');
-        if (liveUi) liveUi(link);
-      };
-      bc = { sesId: sid, stream, stop };
-      LIVE = bc;
-      vtrack.addEventListener('ended', stop);
-      window.onbeforeunload = () => '방송 중이에요. 나가면 방송이 끊겨요.';
-      drawBc();
-    }
-    // 방송은 다른 페이지로 옮겨 가도 끊기지 않아요 (탭을 닫거나 새로고침하면 끊겨요)
-    const ui = async (link = '') => {
-      if (tok !== navTok) return;
-      bc = LIVE && LIVE.sesId === ses.id ? LIVE : null;
-      const { data } = await sb.from('live_sessions').select('*').eq('id', ses.id).maybeSingle();
-      if (data) ses = data;
-      drawn.cfg = '';
-      drawCfg();
-      drawBc(link);
-      refresh();
-    };
-    liveUi = ui;
-    cleanups.push(() => { if (liveUi === ui) liveUi = null; });
-    drawBc();
 
     /* --- 문제 목록 --- */
     const drawPlist = () => {
